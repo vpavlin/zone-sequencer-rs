@@ -155,7 +155,8 @@ fn zone_publish_inner(
                 Ok(result) => {
                     let id_bytes: [u8; 32] = result.inscription_id.into();
                     let id_hex = hex::encode(id_bytes);
-                    eprintln!("zone_publish: inscription_id={}", id_hex);
+                    let cp_last_msg_id = hex::encode(<[u8; 32]>::from(result.checkpoint.last_msg_id));
+                    eprintln!("zone_publish: inscription_id={id_hex} checkpoint.last_msg_id={cp_last_msg_id}");
                     // Save checkpoint with pending_txs cleared + channel sidecar.
                     let mut clean_cp = result.checkpoint.clone();
                     clean_cp.pending_txs.clear();
@@ -472,62 +473,128 @@ fn zone_sequencer_create_inner(
 
     let rt = get_runtime();
 
-    let checkpoint = load_checkpoint(ckpt_path, channel_id_hex_str).or_else(|| {
+    // Scan the channel for its latest on-chain message ID, starting from
+    // `start_slot`.  Returns the last MsgId found, or `fallback` if the scan
+    // finds nothing or fails.
+    let scan_channel_tip = |start_slot: u64,
+                             fallback: Option<lb_core::mantle::ops::channel::MsgId>|
+     -> Option<lb_core::mantle::ops::channel::MsgId> {
+        rt.block_on(async {
+            let indexer = ZoneIndexer::new(channel_id, url.clone(), None);
+            let http_client = lb_common_http_client::CommonHttpClient::new(None);
+
+            let tip_slot: u64 = match http_client.consensus_info(url.clone()).await {
+                Ok(i) => i.slot.into(),
+                Err(e) => {
+                    eprintln!("zone_sequencer_create: consensus_info failed: {e}");
+                    return fallback;
+                }
+            };
+
+            let cursor = serde_json::from_str::<logos_blockchain_zone_sdk::indexer::Cursor>(
+                &format!(r#"{{"slot":{},"last_id":null}}"#, start_slot)
+            ).ok();
+
+            eprintln!("zone_sequencer_create: scan_channel_tip start_slot={start_slot} tip_slot={tip_slot}");
+            let mut last_msg_id = fallback;
+            let mut pages = 0u32;
+            // Slot-based cursor: advance by PAGE_SLOTS when the indexer returns
+            // an empty page (cursor stuck).  This avoids an infinite loop when
+            // no messages exist in a slot range — the indexer returns the same
+            // cursor repeatedly on empty pages.
+            const PAGE_SLOTS: u64 = 10_000;
+            let mut current_slot = start_slot;
+            loop {
+                // Build a fresh slot-based cursor each iteration so we always
+                // advance even when the indexer cursor is stuck.
+                let cursor_opt = serde_json::from_str::<logos_blockchain_zone_sdk::indexer::Cursor>(
+                    &format!(r#"{{"slot":{},"last_id":null}}"#, current_slot)
+                ).ok();
+
+                let poll = match indexer.next_messages(cursor_opt, 1000).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("zone_sequencer_create: channel scan error: {e}");
+                        break;
+                    }
+                };
+                pages += 1;
+                let msg_count = poll.messages.len();
+                if let Some(last) = poll.messages.last() {
+                    let id_hex = hex::encode(<[u8; 32]>::from(last.id));
+                    eprintln!("zone_sequencer_create: scan page {pages}: {msg_count} msgs, latest id={id_hex}");
+                    last_msg_id = Some(last.id);
+                    // Advance past all the messages on this page.
+                    let page_cursor_slot = serde_json::to_value(&poll.cursor)
+                        .ok()
+                        .and_then(|v| v["slot"].as_u64())
+                        .unwrap_or(current_slot + 1);
+                    current_slot = page_cursor_slot.max(current_slot + 1);
+                } else {
+                    eprintln!("zone_sequencer_create: scan page {pages}: 0 msgs (gap), advancing +{PAGE_SLOTS} slots");
+                    // Empty page: indexer cursor may be stuck.  Jump forward.
+                    current_slot += PAGE_SLOTS;
+                }
+                eprintln!("zone_sequencer_create: scan next_slot={current_slot} tip_slot={tip_slot}");
+                if current_slot >= tip_slot {
+                    break;
+                }
+            }
+            let final_id = last_msg_id.map(|id| hex::encode(<[u8; 32]>::from(id))).unwrap_or_else(|| "none".to_string());
+            eprintln!("zone_sequencer_create: scan complete after {pages} pages, last_msg_id={final_id}");
+            last_msg_id
+        })
+    };
+
+    let checkpoint = if let Some(mut cp) = load_checkpoint(ckpt_path, channel_id_hex_str) {
+        // Checkpoint loaded — verify its last_msg_id against the actual on-chain
+        // channel tip.  If the channel advanced while we were offline (another
+        // sequencer instance wrote to it, or we missed blocks), our stored
+        // last_msg_id is stale.  Using it as the parent causes every publish to
+        // be rejected by block producers with InvalidParent; the tx is silently
+        // dropped from the mempool and the channel write never lands on-chain.
+        let start_slot: u64 = cp.lib_slot.into();
+        eprintln!("zone_sequencer_create: verifying checkpoint last_msg_id from slot {start_slot}...");
+        if let Some(on_chain) = scan_channel_tip(start_slot, Some(cp.last_msg_id)) {
+            let stale = <[u8; 32]>::from(on_chain) != <[u8; 32]>::from(cp.last_msg_id);
+            if stale {
+                eprintln!(
+                    "zone_sequencer_create: checkpoint stale — advancing last_msg_id: {} → {}",
+                    hex::encode(<[u8; 32]>::from(cp.last_msg_id)),
+                    hex::encode(<[u8; 32]>::from(on_chain))
+                );
+                cp.last_msg_id = on_chain;
+            } else {
+                eprintln!("zone_sequencer_create: checkpoint is current");
+            }
+        }
+        Some(cp)
+    } else {
         // No checkpoint — bootstrap by scanning the channel for the latest
         // inscription.  Without this, the sequencer starts with MsgId::root()
         // as parent, which is only valid for brand-new channels.  On existing
         // channels the node rejects inscriptions with a duplicate root parent.
         eprintln!("zone_sequencer_create: bootstrapping last_msg_id from chain...");
-        rt.block_on(async {
-            let indexer = ZoneIndexer::new(channel_id, url.clone(), None);
-            let http_client = lb_common_http_client::CommonHttpClient::new(None);
-
-            let info = http_client.consensus_info(url.clone()).await.ok()?;
-            let tip_slot: u64 = info.slot.into();
-            let lib: lb_core::header::HeaderId = info.lib;
-
-            // Scan the last 100k slots for our channel's messages
-            let lookback: u64 = 100_000;
-            let start_slot = tip_slot.saturating_sub(lookback);
-            let cursor = serde_json::from_str::<logos_blockchain_zone_sdk::indexer::Cursor>(
-                &format!(r#"{{"slot":{},"last_id":null}}"#, start_slot)
-            ).ok();
-
-            let mut last_msg_id = None;
-            let mut cursor_opt = cursor;
-            loop {
-                let poll = indexer.next_messages(cursor_opt, 1000).await.ok()?;
-                if let Some(last) = poll.messages.last() {
-                    last_msg_id = Some(last.id);
-                }
-                if poll.messages.is_empty() {
-                    break;
-                }
-                // Check if cursor advanced past tip
-                let cursor_val = serde_json::to_value(&poll.cursor).ok()?;
-                let cursor_slot = cursor_val["slot"].as_u64().unwrap_or(0);
-                if cursor_slot >= tip_slot {
-                    break;
-                }
-                cursor_opt = Some(poll.cursor);
-            }
-
-            if let Some(msg_id) = last_msg_id {
-                let lib_slot = info.slot;
-                eprintln!("zone_sequencer_create: bootstrapped last_msg_id={}",
-                    hex::encode(<[u8; 32]>::from(msg_id)));
-                Some(SequencerCheckpoint {
-                    last_msg_id: msg_id,
-                    pending_txs: vec![],
-                    lib,
-                    lib_slot,
-                })
-            } else {
-                eprintln!("zone_sequencer_create: no existing inscriptions — starting from root");
-                None
-            }
-        })
-    });
+        let info = rt.block_on(lb_common_http_client::CommonHttpClient::new(None)
+            .consensus_info(url.clone()));
+        let info = info.ok()?;
+        let tip_slot: u64 = info.slot.into();
+        let lookback: u64 = 100_000;
+        let start_slot = tip_slot.saturating_sub(lookback);
+        if let Some(msg_id) = scan_channel_tip(start_slot, None) {
+            eprintln!("zone_sequencer_create: bootstrapped last_msg_id={}",
+                hex::encode(<[u8; 32]>::from(msg_id)));
+            Some(SequencerCheckpoint {
+                last_msg_id: msg_id,
+                pending_txs: vec![],
+                lib: info.lib,
+                lib_slot: info.slot,
+            })
+        } else {
+            eprintln!("zone_sequencer_create: no existing inscriptions — starting from root");
+            None
+        }
+    };
 
     eprintln!("zone_sequencer_create: node={} channel={} checkpoint={}",
         url, channel_id_hex_str,
@@ -592,7 +659,8 @@ fn zone_sequencer_publish_inner(
                     Ok(result) => {
                         let id_bytes: [u8; 32] = result.inscription_id.into();
                         let id_hex = hex::encode(id_bytes);
-                        eprintln!("zone_sequencer_publish: inscription_id={}", id_hex);
+                        let cp_last_msg_id = hex::encode(<[u8; 32]>::from(result.checkpoint.last_msg_id));
+                        eprintln!("zone_sequencer_publish: inscription_id={id_hex} checkpoint.last_msg_id={cp_last_msg_id}");
                         let mut clean_cp = result.checkpoint.clone();
                         clean_cp.pending_txs.clear();
                         save_checkpoint(&h.checkpoint_path, &clean_cp, &h.channel_id_hex);
