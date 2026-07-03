@@ -78,3 +78,30 @@ if (id) {
 
 - [logos-zone-sequencer-module](https://github.com/jimmy-claw/logos-zone-sequencer-module) — Logos Core Qt plugin using this library
 - [zone-inscribe](https://github.com/jimmy-claw/zone-inscribe) — standalone CLI tool using zone-sdk directly
+
+## Building against logos-blockchain v0.2
+
+The crate is a drop-in FFI replacement for the v0.1.x build — the C ABI in
+`zone_sequencer.h` is unchanged. `cargo build` / `cargo test` work out of the box.
+
+Dependencies are pinned to **`xAlisher/logos-blockchain@39e29398`** — a fork of
+logos-blockchain v0.2 (testnet rev `8784b837` == tag `0.2.0`) with one cleanup commit.
+
+> ℹ️ **Why a fork.** The upstream v0.2 rev (and every v0.2 tag) ships a stray committed
+> gitlink `.claude/worktrees/wf_d6259406-6a4-9` with **no `.gitmodules` entry**, which
+> makes `cargo`'s submodule walk abort on any git-dependency build
+> (`no URL configured for submodule ...; class=Submodule (17)`). Reported upstream as
+> logos-blockchain#3062. Our fork branch `v0.2-nogitlink` just removes that gitlink.
+> **Once #3062 is merged upstream, repoint the four `logos-blockchain-*` deps back to
+> `logos-blockchain/logos-blockchain` at the fixed rev.**
+
+```sh
+cargo test --lib        # builds the full v0.2 workspace from the fork; 6/6 pass
+```
+
+Live end-to-end test (opt-in, against a v0.2 node):
+
+```sh
+ZSR_NODE=http://<node>:8080 ZSR_KEY=<64-hex-signing-key> \
+  cargo test --release e2e_publish_then_query -- --ignored --nocapture
+```
